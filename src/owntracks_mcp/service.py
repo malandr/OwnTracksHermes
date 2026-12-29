@@ -151,6 +151,7 @@ class OwnTracksService:
                 "mqtt_enabled": s.mqtt_enabled,
                 "mqtt_host_configured": s.mqtt_host is not None,
                 "allowlist_entries": len(s.report_location_allow),
+                "identity_map_entries": len(s.mqtt_identity_map),
                 "timeout_s": s.report_location_timeout_s,
                 "min_interval_s": s.report_location_min_interval_s,
             },
@@ -385,9 +386,12 @@ class OwnTracksService:
 
         This is a write/command operation, not a read. Safety rails, in order:
 
-        1. The device must be on OWNTRACKS_REPORT_LOCATION_ALLOW (empty =
-           nobody) and MQTT must be explicitly enabled; otherwise nothing is
-           published and the outcome says so.
+        1. The Recorder identity must have an explicit MQTT identity mapping
+           (OWNTRACKS_MQTT_IDENTITY_MAP_JSON; Recorder names are not
+           necessarily MQTT topic identities), the exact mapped identity must
+           be on OWNTRACKS_REPORT_LOCATION_ALLOW (empty = nobody,
+           case-sensitive), and MQTT must be explicitly enabled; otherwise
+           nothing is published and the outcome says so.
         2. Per-device lock: concurrent requests for one device serialize, so
            the second one sees the first one's result.
         3. Already-fresh short-circuit: a fix <= 300 s old is returned as-is
@@ -395,10 +399,14 @@ class OwnTracksService:
         4. Per-device rate limit (OWNTRACKS_REPORT_LOCATION_MIN_INTERVAL_S).
         5. Publish QoS 1, non-retained. A broker PUBACK only proves the
            broker took the message -- never that the phone received it.
-        6. Poll the Recorder. ``verified`` is true only for a *new* fix that
-           either carries the requested trigger (``t: "r"``) or was
-           timestamped at/after the request was sent. A late-arriving older
-           fix does not verify anything.
+        6. Poll the Recorder. ``verified`` is true only for a valid fix
+           strictly newer than the pre-request baseline, not implausibly
+           future-dated, that either carries the requested trigger
+           (``t: "r"``, within a bounded clock-skew window) or was
+           timestamped at/after the request second. A delayed older fix --
+           even an old ``t: "r"`` -- does not verify anything. Publish
+           outcomes distinguish not-sent / unknown (lost PUBACK, never
+           auto-retry) / broker-acknowledged.
         7. On timeout the result is honestly ``timeout_unverified`` with the
            last known location. It does not claim the device is offline:
            there is no heartbeat, and silence proves nothing either way.
@@ -420,14 +428,36 @@ class OwnTracksService:
         self, u: str, d: str, key: tuple[str, str], wait: float
     ) -> dict[str, Any]:
         s = self.settings
-        base: dict[str, Any] = {"user": u, "device": d, "request_sent": False, "verified": False}
+        # request_sent: True = broker acknowledged, False = definitely not
+        # sent, None = publish attempted but outcome unknown (lost PUBACK).
+        base: dict[str, Any] = {
+            "user": u, "device": d, "request_sent": False,
+            "publish_state": "not_sent", "verified": False,
+        }
 
-        if not s.report_location_allowed(u, d):
+        target = s.report_location_target(u, d)
+        if target is None:
+            return {
+                **base,
+                "outcome": "identity_unmapped",
+                "note": (
+                    f"No MQTT identity mapping is configured for Recorder device "
+                    f"{u}/{d} (OWNTRACKS_MQTT_IDENTITY_MAP_JSON), so nothing was "
+                    "published. The Recorder name is not necessarily the MQTT "
+                    "command topic identity, and guessing could command nobody "
+                    "while looking successful."
+                ),
+            }
+        mqtt_user, mqtt_device = target
+        base["mqtt_user"], base["mqtt_device"] = mqtt_user, mqtt_device
+
+        if not s.report_location_allowed(mqtt_user, mqtt_device):
             return {
                 **base,
                 "outcome": "not_allowlisted",
                 "note": (
-                    f"{u}/{d} is not on OWNTRACKS_REPORT_LOCATION_ALLOW, so no "
+                    f"MQTT identity {mqtt_user}/{mqtt_device} is not on "
+                    "OWNTRACKS_REPORT_LOCATION_ALLOW (exact, case-sensitive), so no "
                     "reportLocation command was sent. An empty allowlist means nobody "
                     "may be commanded."
                 ),
@@ -479,12 +509,26 @@ class OwnTracksService:
 
         sent_at = self.clock().timestamp()
         # Record the attempt before publishing so a failing broker/device
-        # cannot be hammered by immediate retries.
+        # cannot be hammered by immediate retries -- including the
+        # publish-outcome-unknown case, which must never auto-retry.
         self._last_request_at[key] = self._monotonic()
         try:
-            topic = await self.publisher.publish_report_location(u, d)
+            topic = await self.publisher.publish_report_location(mqtt_user, mqtt_device)
         except MqttPublishError as exc:
-            out = {**base, "outcome": "publish_failed", "note": str(exc)}
+            unknown = exc.publish_state == "unknown"
+            out = {
+                **base,
+                "outcome": "publish_unverified" if unknown else "publish_failed",
+                "request_sent": None if unknown else False,
+                "publish_state": exc.publish_state,
+                "note": str(exc)
+                + (
+                    " Do not retry immediately; the command may already have "
+                    "been accepted."
+                    if unknown
+                    else ""
+                ),
+            }
             if baseline is not None:
                 out["location"] = self._fmt(baseline, self.clock())
             return out
@@ -492,26 +536,52 @@ class OwnTracksService:
         deadline = self._monotonic() + wait
         latest = baseline
         while True:
-            record = await self._current_record(u, d)
+            try:
+                record = await self._current_record(u, d)
+            except Exception as exc:  # Recorder unreachable after PUBACK
+                out = {
+                    **base,
+                    "outcome": "verification_unavailable",
+                    "request_sent": True,
+                    "publish_state": "broker_acknowledged",
+                    "topic": topic,
+                    "note": (
+                        "reportLocation was published and broker-acknowledged "
+                        "(QoS 1), but the Recorder could not be checked for a "
+                        f"verifying fix ({exc}). Whether the device responded "
+                        "is unknown; do not resend immediately."
+                    ),
+                }
+                if latest is not None:
+                    out["location"] = self._fmt(latest, self.clock())
+                return out
             if record is not None:
                 latest = record
-                tst = geo.num(record.get("tst"))
-                is_new = tst is not None and (baseline_tst is None or tst != baseline_tst)
-                has_fix = geo.num(record.get("lat")) is not None and geo.num(record.get("lon")) is not None
-                if is_new and has_fix and (record.get("t") == "r" or tst >= sent_at):
+                label = geo.verification_label(
+                    record,
+                    baseline_tst=baseline_tst,
+                    sent_at=sent_at,
+                    now_ts=self.clock().timestamp(),
+                )
+                if label is not None:
                     return {
                         **base,
                         "outcome": "verified",
                         "request_sent": True,
+                        "publish_state": "broker_acknowledged",
                         "verified": True,
-                        "verification": (
-                            "requested_trigger" if record.get("t") == "r" else "post_request_fix"
-                        ),
+                        "verification": label,
                         "topic": topic,
                         "location": self._fmt(record, self.clock()),
                         "note": (
-                            "The Recorder received a new fix after the request; "
-                            "that -- not the MQTT publish -- is the verification."
+                            "The Recorder received a new fix carrying the "
+                            "requested trigger after the request; that -- not "
+                            "the MQTT publish -- is the verification."
+                            if label == "requested_trigger"
+                            else "A new fix timestamped at/after the request was "
+                            "observed in the Recorder. That verifies a fresh "
+                            "fix, though a scheduled fix in the same second "
+                            "cannot be proven to be caused by the command."
                         ),
                     }
             remaining = deadline - self._monotonic()
@@ -523,6 +593,7 @@ class OwnTracksService:
             **base,
             "outcome": "timeout_unverified",
             "request_sent": True,
+            "publish_state": "broker_acknowledged",
             "topic": topic,
             "waited_seconds": wait,
             "note": (

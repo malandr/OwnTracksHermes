@@ -60,8 +60,10 @@ times `2026-09-27T14:30` (local time zone).
    position is not fresh, consider `request_fresh_location` (a write; it only
    works for allowlisted devices). Relay its outcome honestly: `verified`
    means a new fix arrived; `timeout_unverified` does **not** mean the device
-   is offline; `not_allowlisted` / `mqtt_disabled` / `rate_limited` mean no
-   command was sent. Never retry a denied or rate-limited request in a loop.
+   is offline; `identity_unmapped` / `not_allowlisted` / `mqtt_disabled` /
+   `rate_limited` mean no command was sent; `publish_unverified` means the
+   command may have been accepted — do not resend. Never retry a denied,
+   rate-limited, or uncertain request in a loop.
 3. Prefer `address`, `locality`, `in_regions` (OwnTracks regions like "Home",
    "Work") or `at_places` (configured named places) over raw coordinates. A
    place status of `uncertain` means GPS accuracy straddles the boundary —

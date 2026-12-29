@@ -28,7 +28,9 @@ mcp_servers:
       # OWNTRACKS_MQTT_HOST: "mqtt.example.com"
       # OWNTRACKS_MQTT_USERNAME: "owntracks-cmd"
       # OWNTRACKS_MQTT_PASSWORD: "${OWNTRACKS_MQTT_PASSWORD}"
-      # OWNTRACKS_REPORT_LOCATION_ALLOW: "alice/phone"   # empty = nobody
+      # OWNTRACKS_REPORT_LOCATION_ALLOW: "alice/phone"   # empty = nobody, exact case
+      # Recorder identity -> exact MQTT identity (required, fail-closed):
+      # OWNTRACKS_MQTT_IDENTITY_MAP_JSON: '{"alice/phone":"alice/phone"}' 
     timeout: 60
     tools:
       resources: false

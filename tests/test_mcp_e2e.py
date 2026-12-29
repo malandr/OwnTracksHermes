@@ -101,11 +101,12 @@ async def test_tools_over_stdio(recorder):
             places = _payload(await session.call_tool("list_places", {}))
             assert places["places"] == []
 
-            # No allowlist / MQTT in this config: denied, nothing sent.
+            # No identity mapping / allowlist / MQTT in this config: fail
+            # closed, nothing sent.
             fresh = _payload(
                 await session.call_tool("request_fresh_location", {"user": "nico"})
             )
-            assert fresh["outcome"] == "not_allowlisted"
+            assert fresh["outcome"] == "identity_unmapped"
             assert fresh["request_sent"] is False and fresh["verified"] is False
 
             bad = await session.call_tool("get_location_history", {"user": "anna"})

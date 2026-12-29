@@ -203,7 +203,10 @@ def _parse_allowlist(value: str | None) -> frozenset[tuple[str, str]]:
     Comma-separated ``user/device`` entries; ``user/*`` allows any device of
     that user. Empty/unset means **nobody** -- the write tool is off until a
     device is explicitly listed. There is deliberately no ``*`` (everyone)
-    form. Matching is case-insensitive.
+    form. Entries name the exact MQTT identity (see
+    OWNTRACKS_MQTT_IDENTITY_MAP_JSON) and matching is case-sensitive, because
+    MQTT topics are: ``amalash/iPad Pro`` is not ``amalash/ipad-pro``.
+    Entries that differ only by case are rejected as ambiguous.
     """
     if value is None or not value.strip():
         return frozenset()
@@ -224,8 +227,82 @@ def _parse_allowlist(value: str | None) -> frozenset[tuple[str, str]]:
                 "OWNTRACKS_REPORT_LOCATION_ALLOW entries must look like 'user/device' "
                 f"or 'user/*', got {entry!r}"
             )
-        out.add((user.lower(), device.lower()))
+        entry_pair = (user, device)
+        for existing in out:
+            if existing != entry_pair and (existing[0].lower(), existing[1].lower()) == (
+                user.lower(), device.lower()
+            ):
+                raise ConfigError(
+                    "OWNTRACKS_REPORT_LOCATION_ALLOW has case-colliding entries "
+                    f"{existing[0]}/{existing[1]} and {user}/{device}; MQTT topics are "
+                    "case-sensitive, so keep only the exact one"
+                )
+        out.add(entry_pair)
     return frozenset(out)
+
+
+def _parse_identity_map(value: str | None) -> dict[tuple[str, str], tuple[str, str]]:
+    """OWNTRACKS_MQTT_IDENTITY_MAP_JSON: Recorder identity -> exact MQTT identity.
+
+    The Recorder's user/device names are not necessarily the MQTT topic
+    identity: a device recorded as ``amalash/ipad-pro`` may subscribe to
+    commands as ``amalash/iPad Pro`` (case-sensitive, with a space).
+    Publishing to the Recorder name would silently command nobody, and a
+    broker PUBACK would not reveal it. So every commanded device needs an
+    explicit mapping::
+
+        {"amalash/ipad-pro": "amalash/iPad Pro", "amalash/iphone": "amalash/iphone"}
+
+    No mapping = fail closed, nothing is published. Keys are matched
+    case-insensitively against the Recorder identity (Recorder names are
+    resolved canonically first); values are the exact, case-sensitive MQTT
+    user/device. Case-colliding keys or targets, and two Recorder identities
+    mapping to the same target, are rejected as ambiguous.
+    """
+    raw = _parse_json("OWNTRACKS_MQTT_IDENTITY_MAP_JSON", value)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(
+            'OWNTRACKS_MQTT_IDENTITY_MAP_JSON must be a JSON object like '
+            '{"amalash/ipad-pro": "amalash/iPad Pro"}'
+        )
+    out: dict[tuple[str, str], tuple[str, str]] = {}
+    for key, target in raw.items():
+        if not isinstance(key, str) or not isinstance(target, str):
+            raise ConfigError(
+                "OWNTRACKS_MQTT_IDENTITY_MAP_JSON keys and values must be 'user/device' strings"
+            )
+        k_user, k_sep, k_device = key.partition("/")
+        t_user, t_sep, t_device = target.partition("/")
+        k_user, k_device, t_user, t_device = (
+            k_user.strip(), k_device.strip(), t_user.strip(), t_device.strip(),
+        )
+        if not k_sep or not _valid_topic_segment(k_user) or not _valid_topic_segment(k_device):
+            raise ConfigError(
+                f"OWNTRACKS_MQTT_IDENTITY_MAP_JSON key {key!r} must look like 'user/device'"
+            )
+        if not t_sep or not _valid_topic_segment(t_user) or not _valid_topic_segment(t_device) \
+                or t_device == "*":
+            raise ConfigError(
+                f"OWNTRACKS_MQTT_IDENTITY_MAP_JSON[{key!r}] must be an exact MQTT "
+                f"'user/device', got {target!r}"
+            )
+        for existing_key, existing_target in out.items():
+            if (existing_key[0].lower(), existing_key[1].lower()) == (k_user.lower(), k_device.lower()):
+                raise ConfigError(
+                    "OWNTRACKS_MQTT_IDENTITY_MAP_JSON has duplicate/case-colliding keys "
+                    f"for {k_user}/{k_device}"
+                )
+            if (existing_target[0].lower(), existing_target[1].lower()) == (
+                t_user.lower(), t_device.lower()
+            ):
+                raise ConfigError(
+                    "OWNTRACKS_MQTT_IDENTITY_MAP_JSON maps two Recorder identities to "
+                    f"the same or case-colliding MQTT target {t_user}/{t_device}"
+                )
+        out[(k_user, k_device)] = (t_user, t_device)
+    return out
 
 
 @dataclass(frozen=True)
@@ -256,6 +333,8 @@ class Settings:
     mqtt_tls: bool = False
     mqtt_topic_prefix: str = "owntracks"
     mqtt_client_id: str = "owntracks-mcp"
+    # Recorder (user, device) -> exact MQTT (user, device). See parser above.
+    mqtt_identity_map: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
 
     @property
     def api_base(self) -> str:
@@ -271,9 +350,23 @@ class Settings:
             return None
         return self.places.get(name.strip().lower())
 
-    def report_location_allowed(self, user: str, device: str) -> bool:
+    def report_location_target(self, user: str, device: str) -> tuple[str, str] | None:
+        """Exact MQTT identity for a Recorder identity, or None (fail closed)."""
+        exact = self.mqtt_identity_map.get((user, device))
+        if exact is not None:
+            return exact
+        matches = [
+            target
+            for (u, d), target in self.mqtt_identity_map.items()
+            if u.lower() == user.lower() and d.lower() == device.lower()
+        ]
+        # Config validation rejects case-colliding keys, so at most one match.
+        return matches[0] if len(matches) == 1 else None
+
+    def report_location_allowed(self, mqtt_user: str, mqtt_device: str) -> bool:
+        """Allowlist check against the exact, case-sensitive MQTT identity."""
         allow = self.report_location_allow
-        return (user.lower(), device.lower()) in allow or (user.lower(), "*") in allow
+        return (mqtt_user, mqtt_device) in allow or (mqtt_user, "*") in allow
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -349,4 +442,5 @@ class Settings:
             mqtt_topic_prefix=topic_prefix,
             mqtt_client_id=(env.get("OWNTRACKS_MQTT_CLIENT_ID") or "owntracks-mcp").strip()
             or "owntracks-mcp",
+            mqtt_identity_map=_parse_identity_map(env.get("OWNTRACKS_MQTT_IDENTITY_MAP_JSON")),
         )

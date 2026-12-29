@@ -164,12 +164,20 @@ OWNTRACKS_MQTT_HOST=mqtt.example.com
 OWNTRACKS_MQTT_USERNAME=owntracks-cmd        # dedicated, least-privilege
 OWNTRACKS_MQTT_PASSWORD=…                    # secret; never persisted for the checker
 OWNTRACKS_REPORT_LOCATION_ALLOW=anna/iphone,nico/pixel   # empty = nobody
+# Recorder identity -> exact MQTT identity (topics are case-sensitive; a
+# device recorded as amalash/ipad-pro may subscribe as "amalash/iPad Pro"):
+OWNTRACKS_MQTT_IDENTITY_MAP_JSON={"anna/iphone":"anna/iphone","nico/pixel":"nico/pixel"}
 ```
 
 How a request behaves:
 
-1. **Allowlist first.** A device not on `OWNTRACKS_REPORT_LOCATION_ALLOW`
-   (or MQTT disabled) → nothing is published; the outcome says why.
+1. **Identity mapping + allowlist first.** The Recorder name is not
+   necessarily the MQTT topic identity, so each commanded device needs an
+   explicit `OWNTRACKS_MQTT_IDENTITY_MAP_JSON` entry; missing mapping →
+   `identity_unmapped`, nothing published (guessing could command nobody
+   while a broker PUBACK looks like success). The allowlist is then checked
+   against the exact mapped MQTT identity, case-sensitively. Not allowlisted
+   or MQTT disabled → nothing is published; the outcome says why.
 2. **Already-fresh short-circuit.** If the latest fix is ≤300 s old
    (`freshness: "fresh"`), it is returned without commanding the device.
 3. **Per-device lock + rate limit.** Concurrent requests for one device
@@ -180,9 +188,18 @@ How a request behaves:
    command would re-fire on every reconnect). A QoS 1 PUBACK only proves the
    *broker* took the message — not that the phone received it.
 5. **Verify in the Recorder.** The tool polls the Recorder and reports
-   `verified: true` only for a *new* fix that carries the requested trigger
-   (`t: "r"`) or is timestamped at/after the request. A late-arriving older
-   fix does not count.
+   `verified: true` only for a valid fix strictly newer than the
+   pre-request baseline, not implausibly future-dated, that carries the
+   requested trigger (`t: "r"`, within a 300 s clock-skew window) or is
+   timestamped at/after the request second (`post_request_fix_observed` — a
+   scheduled fix in that second cannot be proven causal). A delayed older
+   fix, even an old `t: "r"`, does not count. `publish_state` distinguishes
+   `not_sent` / `unknown` (publish attempted, PUBACK lost — `request_sent:
+   null`, never auto-retry) / `broker_acknowledged`; if the Recorder is
+   unreachable after a PUBACK the outcome is `verification_unavailable`,
+   preserving the send evidence. Each one-shot MQTT connection uses a unique
+   client id (configured id as prefix) so concurrent requests cannot take
+   over each other's session.
 6. **Honest timeout.** If nothing qualifying arrives, the outcome is
    `timeout_unverified` with the last known fix. There is **no heartbeat**:
    silence does not prove the device is offline, asleep, or unreachable, and
@@ -207,13 +224,14 @@ not where it is.
 | `OWNTRACKS_DATA_DIR` | no | Where reminders are stored (default `$HERMES_HOME/owntracks`, i.e. `~/.hermes/owntracks`) |
 | `OWNTRACKS_PRIMARY_DEVICES_JSON` | no | Primary device per person, e.g. `{"anna":"iphone","nico":"pixel"}`. Person queries (last location, history, distance, reminders, fresh-location requests) use it when no device is named; "everyone" lists one entry per person. |
 | `OWNTRACKS_PLACES_JSON` | no | Named places, e.g. `{"home":{"lat":51.96,"lon":7.62,"radius_m":150},"school":{"lat":51.95,"lon":7.60}}` (`radius_m` defaults to 150). Locations report `inside`/`outside`/`uncertain` per place — uncertain when the GPS accuracy circle straddles the boundary. Also usable as reminder places and `get_distance(place=…)`. |
-| `OWNTRACKS_REPORT_LOCATION_ALLOW` | no | Devices that may be sent `reportLocation`: comma-separated `user/device` or `user/*`. **Empty/unset = nobody.** There is no "everyone" form. |
+| `OWNTRACKS_REPORT_LOCATION_ALLOW` | no | Exact MQTT identities that may be sent `reportLocation`: comma-separated `user/device` or `user/*`, case-sensitive. **Empty/unset = nobody.** There is no "everyone" form. |
+| `OWNTRACKS_MQTT_IDENTITY_MAP_JSON` | for `request_fresh_location` | Recorder identity → exact MQTT identity, e.g. `{"amalash/ipad-pro":"amalash/iPad Pro"}`. No mapping = fail closed, nothing published. |
 | `OWNTRACKS_MQTT_ENABLED` | no | `true` enables publishing `reportLocation`. Default `false`. |
 | `OWNTRACKS_MQTT_HOST` / `OWNTRACKS_MQTT_PORT` | if MQTT enabled | Broker address (port default 1883). |
 | `OWNTRACKS_MQTT_USERNAME` / `OWNTRACKS_MQTT_PASSWORD` | no | Broker credentials. Use a dedicated least-privilege user that may only publish to `owntracks/+/+/cmd` if your broker supports ACLs. The password is never persisted to the reminder checker's `recorder.json`. |
 | `OWNTRACKS_MQTT_TLS` | no | `true` for TLS to the broker (default `false`). |
 | `OWNTRACKS_MQTT_TOPIC_PREFIX` | no | Command topic prefix (default `owntracks` → `owntracks/<user>/<device>/cmd`). |
-| `OWNTRACKS_MQTT_CLIENT_ID` | no | MQTT client id (default `owntracks-mcp`). |
+| `OWNTRACKS_MQTT_CLIENT_ID` | no | MQTT client id prefix (default `owntracks-mcp`); a unique suffix is added per one-shot connection, so broker ACLs should key on username/prefix, not an exact client id. |
 | `OWNTRACKS_REPORT_LOCATION_TIMEOUT_S` | no | Default wait for a verifying fix (default 30). |
 | `OWNTRACKS_REPORT_LOCATION_POLL_INTERVAL_S` | no | Recorder polling interval while waiting (default 2). |
 | `OWNTRACKS_REPORT_LOCATION_MIN_INTERVAL_S` | no | Per-device rate limit between requests (default 60). |

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 from typing import Protocol
 
 from .config import Settings, _valid_topic_segment
@@ -25,8 +26,21 @@ REPORT_LOCATION_PAYLOAD = json.dumps({"_type": "cmd", "action": "reportLocation"
 class MqttPublishError(ValueError):
     """The command could not be published. Message is meant for the agent.
 
+    ``publish_state`` distinguishes what is actually known:
+    ``"not_sent"`` -- publish was never attempted (bad topic, connect refused,
+    paho missing), so the command definitely did not go out;
+    ``"unknown"`` -- publish was attempted but the QoS 1 PUBACK was lost, so
+    the broker (and possibly the device) may have accepted it. Callers must
+    not claim either "sent" or "not sent" for the unknown case, and must not
+    auto-retry it.
     Never includes credentials.
     """
+
+    def __init__(self, message: str, *, publish_state: str = "not_sent"):
+        super().__init__(message)
+        if publish_state not in ("not_sent", "unknown"):
+            raise ValueError(f"bad publish_state {publish_state!r}")
+        self.publish_state = publish_state
 
 
 class ReportLocationPublisher(Protocol):
@@ -62,9 +76,15 @@ class MqttCommandPublisher:
                 "paho-mqtt is not installed, so reportLocation cannot be published."
             ) from exc
 
+        # Unique client id per one-shot connection: concurrent requests to
+        # different devices (allowed by the per-device locks) must not take
+        # over each other's MQTT session. The configured id is a prefix;
+        # broker ACLs should key on the username or this prefix, not an
+        # exact client id.
+        client_id = f"{s.mqtt_client_id[:40]}-{secrets.token_hex(4)}"
         client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
-            client_id=s.mqtt_client_id,
+            client_id=client_id,
             protocol=mqtt.MQTTv311,
         )
         if s.mqtt_username:
@@ -87,6 +107,7 @@ class MqttCommandPublisher:
             raise MqttPublishError(
                 f"Could not connect to the MQTT broker at {s.mqtt_host}:{s.mqtt_port}: {exc}"
             ) from exc
+        publish_attempted = False
         try:
             client.loop_start()
             if not connected.wait(timeout=max(5.0, s.timeout)):
@@ -99,17 +120,31 @@ class MqttCommandPublisher:
                     f"The MQTT broker refused the connection (reason code {rc}). "
                     "Check OWNTRACKS_MQTT_USERNAME / OWNTRACKS_MQTT_PASSWORD."
                 )
+            publish_attempted = True
             info = client.publish(topic, REPORT_LOCATION_PAYLOAD, qos=1, retain=False)
             info.wait_for_publish(timeout=max(5.0, s.timeout))
             if not info.is_published():
                 raise MqttPublishError(
                     "The MQTT broker did not acknowledge the reportLocation command "
-                    f"on {topic} (QoS 1 PUBACK not received)."
+                    f"on {topic} (QoS 1 PUBACK not received), so whether it was "
+                    "accepted is unknown.",
+                    publish_state="unknown",
                 )
         except MqttPublishError:
             raise
         except Exception as exc:
-            raise MqttPublishError(f"Publishing reportLocation to {topic} failed: {exc}") from exc
+            if publish_attempted:
+                # A failure after publish does not prove the broker or device
+                # never saw the command.
+                raise MqttPublishError(
+                    f"Publishing reportLocation to {topic} failed after the publish "
+                    f"was attempted ({exc}); whether it was accepted is unknown.",
+                    publish_state="unknown",
+                ) from exc
+            raise MqttPublishError(
+                f"Publishing reportLocation to {topic} failed before the publish "
+                f"was attempted ({exc}); the command was not sent."
+            ) from exc
         finally:
             try:
                 client.loop_stop()

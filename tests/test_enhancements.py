@@ -69,6 +69,7 @@ def allowed(**overrides):
         report_location_allow=frozenset({("nico", "pixel")}),
         mqtt_enabled=True,
         mqtt_host="mqtt.test",
+        mqtt_identity_map={("nico", "pixel"): ("nico", "pixel")},
         report_location_poll_interval_s=1,
     )
     base.update(overrides)
@@ -93,6 +94,7 @@ def test_config_parses_primary_places_allowlist_and_mqtt():
         "OWNTRACKS_PLACES_JSON": '{"home": {"lat": 51.96, "lon": 7.62, "radius_m": 200},'
         ' "school": {"lat": 51.95, "lon": 7.60}}',
         "OWNTRACKS_REPORT_LOCATION_ALLOW": "nico/pixel, anna/*",
+        "OWNTRACKS_MQTT_IDENTITY_MAP_JSON": '{"amalash/ipad-pro": "amalash/iPad Pro"}',
         "OWNTRACKS_MQTT_ENABLED": "true",
         "OWNTRACKS_MQTT_HOST": "mqtt.test",
         "OWNTRACKS_MQTT_USERNAME": "cmd",
@@ -101,8 +103,13 @@ def test_config_parses_primary_places_allowlist_and_mqtt():
     assert s.primary_device_for("ANNA") == "iphone"
     assert s.place_named("HOME").radius_m == 200
     assert s.place_named("school").radius_m == 150  # default
-    assert s.report_location_allowed("NICO", "Pixel")
+    # Allowlist matches the exact MQTT identity, case-sensitively.
+    assert s.report_location_allowed("nico", "pixel")
+    assert not s.report_location_allowed("NICO", "Pixel")
     assert s.report_location_allowed("anna", "anything")
+    assert s.report_location_target("amalash", "ipad-pro") == ("amalash", "iPad Pro")
+    assert s.report_location_target("AMALASH", "IPAD-PRO") == ("amalash", "iPad Pro")
+    assert s.report_location_target("amalash", "iphone") is None
     assert not s.report_location_allowed("bob", "pixel")
 
 
@@ -120,6 +127,11 @@ def test_config_parses_primary_places_allowlist_and_mqtt():
     {"OWNTRACKS_MQTT_ENABLED": "true"},  # no host
     {"OWNTRACKS_MQTT_ENABLED": "maybe", "OWNTRACKS_MQTT_HOST": "h"},
     {"OWNTRACKS_MQTT_PASSWORD": "secret-without-user"},
+    {"OWNTRACKS_REPORT_LOCATION_ALLOW": "anna/iPhone, anna/iphone"},  # case collision
+    {"OWNTRACKS_MQTT_IDENTITY_MAP_JSON": '{"a/b": "a/B", "a/c": "a/b"}'},  # colliding targets
+    {"OWNTRACKS_MQTT_IDENTITY_MAP_JSON": '{"a/b": "a/b", "a/c": "a/b"}'},  # duplicate target
+    {"OWNTRACKS_MQTT_IDENTITY_MAP_JSON": '{"a/b": "a/*"}'},
+    {"OWNTRACKS_MQTT_IDENTITY_MAP_JSON": '{"ab": "a/b"}'},
 ])
 def test_config_rejects_bad_values(env):
     with pytest.raises(ConfigError):
@@ -159,7 +171,8 @@ def test_freshness_thresholds(age, expected):
 @pytest.mark.parametrize("distance,acc,expected", [
     (0, 12, "inside"), (138, 12, "inside"), (140, 12, "uncertain"),
     (150, 12, "uncertain"), (163, 12, "outside"), (10_000, 12, "outside"),
-    (0, None, "uncertain"),
+    (0, None, "uncertain"), (0, -5, "uncertain"), (0, float("nan"), "uncertain"),
+    (0, float("inf"), "uncertain"),
 ])
 def test_place_status_honours_accuracy(distance, acc, expected):
     assert geo.place_status(distance, 150, acc) == expected
@@ -237,7 +250,10 @@ async def test_unknown_primary_device_is_a_config_error():
 
 
 async def test_request_denied_when_allowlist_empty():
-    fake, svc, _ = make(mqtt_enabled=True, mqtt_host="mqtt.test")
+    fake, svc, _ = make(
+        mqtt_enabled=True, mqtt_host="mqtt.test",
+        mqtt_identity_map={("nico", "pixel"): ("nico", "pixel")},
+    )
     out = await svc.request_fresh_location("nico", "pixel")
     assert out["outcome"] == "not_allowlisted"
     assert out["request_sent"] is False and out["verified"] is False
@@ -245,7 +261,10 @@ async def test_request_denied_when_allowlist_empty():
 
 
 async def test_request_denied_when_mqtt_disabled():
-    fake, svc, _ = make(report_location_allow=frozenset({("nico", "pixel")}))
+    fake, svc, _ = make(
+        report_location_allow=frozenset({("nico", "pixel")}),
+        mqtt_identity_map={("nico", "pixel"): ("nico", "pixel")},
+    )
     out = await svc.request_fresh_location("nico", "pixel")
     assert out["outcome"] == "mqtt_disabled"
     assert out["request_sent"] is False
@@ -257,6 +276,7 @@ async def test_request_already_fresh_short_circuits():
     _, svc, _ = make(
         report_location_allow=frozenset({("anna", "*")}),
         mqtt_enabled=True, mqtt_host="mqtt.test",
+        mqtt_identity_map={("anna", "iphone"): ("anna", "iphone")},
     )
     out = await svc.request_fresh_location("anna", "iphone")
     assert out["outcome"] == "already_fresh"
@@ -294,7 +314,7 @@ async def test_request_verified_by_post_request_fix():
     )
     out = await svc.request_fresh_location("nico", wait_seconds=5)
     assert out["outcome"] == "verified"
-    assert out["verification"] == "post_request_fix"
+    assert out["verification"] == "post_request_fix_observed"
 
 
 async def test_request_timeout_is_honestly_unverified():
@@ -423,8 +443,13 @@ def test_mqtt_publish_is_qos1_non_retained(monkeypatch):
     )
     publisher = MqttCommandPublisher(settings)
     topic = asyncio.run(publisher.publish_report_location("nico", "pixel"))
+    first_id = published["client_kwargs"]["client_id"]
     assert topic == "owntracks/nico/pixel/cmd"
     topic_arg, payload, qos, retain = published["publish"]
+    asyncio.run(publisher.publish_report_location("anna", "iphone"))
+    # One-shot connections must not share a client id (session takeover).
+    assert published["client_kwargs"]["client_id"] != first_id
+    assert first_id.startswith("owntracks-mcp-")
     assert (topic_arg, qos, retain) == ("owntracks/nico/pixel/cmd", 1, False)
     assert json.loads(payload) == {"_type": "cmd", "action": "reportLocation"}
 
@@ -446,3 +471,137 @@ async def test_reminder_uses_named_place_and_primary_device(tmp_path):
     assert reminder["place"] == {
         "kind": "circle", "lat": 48.14, "lon": 11.58, "radius_m": 250, "label": "school",
     }
+
+
+# -- GPT review regressions -------------------------------------------------------
+
+
+async def test_request_uses_exact_mqtt_identity_mapping():
+    """Recorder 'ipad-pro' subscribes as MQTT 'iPad Pro': command the latter."""
+    fake = FakeRecorder()
+    fake.devices["amalash"] = ["ipad-pro"]
+    fake.last[("amalash", "ipad-pro")] = _rec(NOW_TS - 7200, *HOME, "amalash", "ipad-pro")
+
+    def respond(f, user, device):
+        f.last[("amalash", "ipad-pro")] = _rec(NOW_TS, *HOME, "amalash", "ipad-pro", t="r")
+
+    publisher = FakePublisher(fake, respond)
+    _, svc, _ = make(
+        publisher=publisher,
+        report_location_allow=frozenset({("amalash", "iPad Pro")}),
+        mqtt_enabled=True, mqtt_host="mqtt.test",
+        mqtt_identity_map={("amalash", "ipad-pro"): ("amalash", "iPad Pro")},
+        report_location_poll_interval_s=1,
+    )
+    svc.client = RecorderClient(
+        svc.settings, transport=httpx.MockTransport(as_httpx_handler(fake))
+    )
+    out = await svc.request_fresh_location("amalash", "ipad-pro", wait_seconds=5)
+    assert out["outcome"] == "verified"
+    assert publisher.calls == [("amalash", "iPad Pro")]  # exact case + space
+    assert out["topic"] == "owntracks/amalash/iPad Pro/cmd"
+    assert out["mqtt_device"] == "iPad Pro"
+
+
+async def test_request_fail_closed_without_identity_mapping():
+    _, svc, _ = make(
+        report_location_allow=frozenset({("nico", "pixel")}),
+        mqtt_enabled=True, mqtt_host="mqtt.test",
+        # no mqtt_identity_map: Recorder name must not be guessed as topic
+    )
+    out = await svc.request_fresh_location("nico", "pixel")
+    assert out["outcome"] == "identity_unmapped"
+    assert out["request_sent"] is False and out["publish_state"] == "not_sent"
+    assert svc.publisher.calls == []
+
+
+async def test_request_allowlist_is_exact_case_on_mapped_target():
+    _, svc, _ = make(
+        report_location_allow=frozenset({("amalash", "ipad pro")}),  # wrong case
+        mqtt_enabled=True, mqtt_host="mqtt.test",
+        mqtt_identity_map={("amalash", "ipad-pro"): ("amalash", "iPad Pro")},
+    )
+    svc.client = RecorderClient(
+        svc.settings,
+        transport=httpx.MockTransport(as_httpx_handler(_amalash_fake())),
+    )
+    out = await svc.request_fresh_location("amalash", "ipad-pro")
+    assert out["outcome"] == "not_allowlisted"
+    assert svc.publisher.calls == []
+
+
+def _amalash_fake():
+    fake = FakeRecorder()
+    fake.devices["amalash"] = ["ipad-pro"]
+    fake.last[("amalash", "ipad-pro")] = _rec(NOW_TS - 7200, *HOME, "amalash", "ipad-pro")
+    return fake
+
+
+@pytest.mark.parametrize("rec,baseline,expected", [
+    # Delayed requested fix from yesterday, newer than an even older baseline.
+    ({"lat": 1, "lon": 2, "tst": NOW_TS - 86400, "t": "r"}, NOW_TS - 90000, None),
+    # Backwards timestamp, even with t:r.
+    ({"lat": 1, "lon": 2, "tst": NOW_TS - 7200, "t": "r"}, NOW_TS - 3600, None),
+    # Same second as baseline: never verifies.
+    ({"lat": 1, "lon": 2, "tst": NOW_TS - 3600, "t": "r"}, NOW_TS - 3600, None),
+    # Far-future timestamp with a non-requested trigger.
+    ({"lat": 1, "lon": 2, "tst": NOW_TS + 3600, "t": "p"}, NOW_TS - 3600, None),
+    # Absent baseline + old requested fix.
+    ({"lat": 1, "lon": 2, "tst": NOW_TS - 86400, "t": "r"}, None, None),
+    # Absent baseline + fresh requested fix.
+    ({"lat": 1, "lon": 2, "tst": NOW_TS - 5, "t": "r"}, None, "requested_trigger"),
+    # Modest device clock skew: t:r stamped 60 s before send, newer than baseline.
+    ({"lat": 1, "lon": 2, "tst": NOW_TS - 60, "t": "r"}, NOW_TS - 3600, "requested_trigger"),
+    # Whole-second tst in the send second (sent_at has a fractional part).
+    ({"lat": 1, "lon": 2, "tst": NOW_TS, "t": "p"}, NOW_TS - 3600, "post_request_fix_observed"),
+    # Invalid coordinates / non-finite time.
+    ({"lat": 999, "lon": 2, "tst": NOW_TS, "t": "r"}, NOW_TS - 3600, None),
+    ({"lat": 1, "lon": 2, "tst": float("inf"), "t": "r"}, NOW_TS - 3600, None),
+])
+def test_verification_label_windows(rec, baseline, expected):
+    label = geo.verification_label(
+        rec, baseline_tst=baseline, sent_at=NOW_TS + 0.7, now_ts=NOW_TS + 1
+    )
+    assert label == expected
+
+
+async def test_request_publish_unknown_is_not_claimed_sent_or_unsent():
+    fake = FakeRecorder()
+    publisher = FakePublisher(
+        fake, error=MqttPublishError("PUBACK lost", publish_state="unknown")
+    )
+    _, svc, _ = make(publisher=publisher, **allowed())
+    svc.client = RecorderClient(
+        svc.settings, transport=httpx.MockTransport(as_httpx_handler(fake))
+    )
+    out = await svc.request_fresh_location("nico", wait_seconds=0)
+    assert out["outcome"] == "publish_unverified"
+    assert out["request_sent"] is None  # unknown, honestly
+    assert out["publish_state"] == "unknown" and out["verified"] is False
+    # Rate limit still applies: no immediate retry of an uncertain publish.
+    out2 = await svc.request_fresh_location("nico", wait_seconds=0)
+    assert out2["outcome"] == "rate_limited"
+    assert len(publisher.calls) == 1
+
+
+async def test_request_recorder_outage_after_puback():
+    fake = FakeRecorder()
+    state = {"published": False}
+
+    def handler(request):
+        if state["published"] and request.url.path.endswith("/last"):
+            return httpx.Response(500, text="recorder down")
+        status, body = fake.handle(request.url.path, request.url.query.decode())
+        return httpx.Response(status, content=json.dumps(body).encode(),
+                              headers={"content-type": "application/json"})
+
+    def respond(f, user, device):
+        state["published"] = True
+
+    _, svc, _ = make(publisher=FakePublisher(fake, respond), **allowed())
+    svc.client = RecorderClient(svc.settings, transport=httpx.MockTransport(handler))
+    out = await svc.request_fresh_location("nico", wait_seconds=5)
+    assert out["outcome"] == "verification_unavailable"
+    assert out["request_sent"] is True
+    assert out["publish_state"] == "broker_acknowledged"
+    assert out["verified"] is False

@@ -222,13 +222,17 @@ async def request_fresh_location(
 ) -> dict[str, Any]:
     """WRITE: ask a device for a fresh location fix (MQTT reportLocation) and verify it.
 
-    Only works for devices on the server's allowlist with MQTT enabled;
-    otherwise nothing is sent and the outcome says why. If the existing fix
-    is already fresh (<=300s) no command is sent. Requests are rate-limited
-    per device. verified=true only when a new fix with the requested trigger
-    (t="r") or timestamped after the request reaches the Recorder -- a
-    broker-acknowledged publish alone proves nothing about the phone. A
-    timeout outcome is unverified and does NOT prove the device is offline.
+    Only works for devices with a configured MQTT identity mapping, on the
+    server's allowlist (exact, case-sensitive), with MQTT enabled; otherwise
+    nothing is sent and the outcome says why. If the existing fix is already
+    fresh (<=300s) no command is sent. Requests are rate-limited per device.
+    verified=true only when a valid fix strictly newer than the pre-request
+    baseline, carrying the requested trigger (t="r", bounded clock skew) or
+    timestamped at/after the request, reaches the Recorder -- a
+    broker-acknowledged publish alone proves nothing about the phone.
+    publish_state distinguishes not_sent / unknown (request_sent=null, do
+    not resend) / broker_acknowledged. A timeout outcome is unverified and
+    does NOT prove the device is offline.
     """
     return await get_service().request_fresh_location(user, device, wait_seconds)
 
