@@ -1,7 +1,7 @@
 ---
 name: owntracks
 description: Answer "where is / where was / how far" questions and set "remind me when I arrive at / leave …" reminders from OwnTracks location data (via the owntracks MCP server).
-version: 0.2.0
+version: 0.3.0
 author: OwnTracksHermes
 license: MIT
 platforms: [linux, macos, windows]
@@ -16,7 +16,8 @@ metadata:
 # OwnTracks location
 
 Location data from the user's own OwnTracks Recorder, exposed by the `owntracks`
-MCP server. Everything is read-only except the location-reminder tools.
+MCP server. Everything is read-only except the location-reminder tools and
+`request_fresh_location`, which commands a device and must be treated as a write.
 
 ## When to Use
 
@@ -34,7 +35,9 @@ MCP server. Everything is read-only except the location-reminder tools.
 | `mcp_owntracks_get_last_location(user?, device?)` | Current position. No user → everyone. `user="me"` → configured default user. |
 | `mcp_owntracks_get_location_history(user, device?, start?, end?, max_points?, stay_min_minutes?)` | Past positions: `stays` (where and how long), `distance_km`, thinned `points` route. |
 | `mcp_owntracks_get_distance(lat?, lon?, user?, device?)` | Straight-line distance from the latest position to a point, or to home when lat/lon are omitted. |
-| `mcp_owntracks_list_devices()` | Discover user and device names. |
+| `mcp_owntracks_list_devices()` | Discover user and device names (and each person's primary device). |
+| `mcp_owntracks_list_places()` | Configured named places. Locations report `inside`/`outside`/`uncertain` per place. |
+| `mcp_owntracks_request_fresh_location(user?, device?, wait_seconds?)` | **Write.** Command an allowlisted device to report a fresh fix and verify it in the Recorder. Only when a fresh fix is actually needed. |
 | `mcp_owntracks_reverse_geocode(lat, lon)` | Address from the Recorder's geocache (only places it has already seen). |
 | `mcp_owntracks_owntracks_status()` | Connection check / troubleshooting (also shows whether the reminder checker runs). |
 | `mcp_owntracks_create_location_reminder(text, place, trigger?, user?, device?, lat?, lon?, radius_m?, repeat?, expires?)` | Reminder that fires when someone arrives at (`arrive`) or leaves (`leave`) a place. |
@@ -51,10 +54,20 @@ times `2026-09-27T14:30` (local time zone).
    If a name is unknown or ambiguous, call `list_devices` once and match case-insensitively
    (users are often lowercase first names).
 2. "Where is X now" → `get_last_location`. Always report **how old** the position is
-   (`age`) and its accuracy if it is worse than ~100 m. A position several hours old
-   is not "now" — say so.
-3. Prefer `address`, `locality` or `in_regions` (named OwnTracks regions like "Home",
-   "Work") over raw coordinates. Add `map_url` when the user may want to look at it.
+   (`age` / `freshness`: fresh ≤300 s, recent ≤3600 s, stale, unknown) and its
+   accuracy if it is worse than ~100 m. A `stale` position is where the device
+   *was*, not "now" — say so. Only if the user needs a current fix and the
+   position is not fresh, consider `request_fresh_location` (a write; it only
+   works for allowlisted devices). Relay its outcome honestly: `verified`
+   means a new fix arrived; `timeout_unverified` does **not** mean the device
+   is offline; `identity_unmapped` / `not_allowlisted` / `mqtt_disabled` /
+   `rate_limited` mean no command was sent; `publish_unverified` means the
+   command may have been accepted — do not resend. Never retry a denied,
+   rate-limited, or uncertain request in a loop.
+3. Prefer `address`, `locality`, `in_regions` (OwnTracks regions like "Home",
+   "Work") or `at_places` (configured named places) over raw coordinates. A
+   place status of `uncertain` means GPS accuracy straddles the boundary —
+   report it as uncertain, don't guess. Add `map_url` when useful.
 4. "Where was X / what did X do" → `get_location_history` with a fitting range, then
    summarise the `stays` chronologically ("08:00–09:00 at home, 09:15–11:00 at work").
    Use a small `max_points` (default 50) unless the route itself matters.

@@ -9,6 +9,47 @@ from typing import Any, Iterable
 
 EARTH_RADIUS_M = 6_371_000.0
 
+# Freshness classification for a fix's age. A fix is "fresh" for five
+# minutes, "recent" for an hour, then "stale"; with no usable timestamp the
+# freshness is "unknown" -- never guessed.
+FRESH_MAX_AGE_S = 300
+RECENT_MAX_AGE_S = 3600
+
+
+def freshness(age_seconds: float | None) -> str:
+    """Classify a fix age: fresh / recent / stale / unknown.
+
+    Small negative ages (device clock slightly ahead) still count as fresh;
+    a timestamp far in the future is not trustworthy, so it is "unknown".
+    """
+    if age_seconds is None:
+        return "unknown"
+    if age_seconds < -FRESH_MAX_AGE_S:
+        return "unknown"
+    if age_seconds <= FRESH_MAX_AGE_S:
+        return "fresh"
+    if age_seconds <= RECENT_MAX_AGE_S:
+        return "recent"
+    return "stale"
+
+
+def place_status(distance_m: float, radius_m: float, accuracy_m: float | None) -> str:
+    """inside / outside / uncertain for a circular place, honouring GPS accuracy.
+
+    The reported accuracy circle around the fix is the best available bound:
+    only when that whole circle is inside the place do we report inside, and
+    only when it is wholly outside do we report outside. Anything straddling
+    the boundary -- or a fix with missing/invalid accuracy -- is "uncertain",
+    not a guess. (GPS accuracy is an estimate, not a certainty.)
+    """
+    if accuracy_m is None or not math.isfinite(accuracy_m) or accuracy_m < 0:
+        return "uncertain"
+    if distance_m + accuracy_m <= radius_m:
+        return "inside"
+    if distance_m - accuracy_m > radius_m:
+        return "outside"
+    return "uncertain"
+
 # OwnTracks "conn" field
 _CONNECTION = {"w": "wifi", "m": "mobile", "o": "offline"}
 # OwnTracks "t" (trigger) field
@@ -23,6 +64,55 @@ _TRIGGER = {
 }
 # OwnTracks "bs" (battery status) field
 _BATTERY_STATUS = {0: "unknown", 1: "unplugged", 2: "charging", 3: "full"}
+
+
+# How far a verifying fix's timestamp may sit from the request: device clock
+# skew behind us (t:"r" fix stamped before we sent) and ahead of us. Beyond
+# this, a timestamp is not evidence about this request.
+VERIFICATION_SKEW_S = FRESH_MAX_AGE_S
+
+
+def verification_label(
+    rec: dict[str, Any],
+    *,
+    baseline_tst: float | None,
+    sent_at: float,
+    now_ts: float,
+) -> str | None:
+    """Whether a Recorder record verifies a reportLocation request.
+
+    Returns "requested_trigger", "post_request_fix_observed", or None.
+
+    A record verifies only if ALL of these hold:
+    - finite, in-range coordinates and a finite timestamp;
+    - strictly newer than the pre-request baseline (same-second and older
+      records never verify, even with t:"r" -- a delayed requested fix from
+      an earlier command is not evidence for this one);
+    - not stamped implausibly far in the future (> VERIFICATION_SKEW_S
+      ahead of now), whatever its trigger;
+    - and either it carries the requested trigger t:"r" with a timestamp no
+      older than VERIFICATION_SKEW_S before the request was sent (modest
+      device clock skew), or its whole-second timestamp is at/after the
+      second the request was sent in (a fix observed after the request --
+      labelled "observed", because a scheduled fix in that same second
+      cannot be proven causal).
+    """
+    lat, lon, tst = num(rec.get("lat")), num(rec.get("lon")), num(rec.get("tst"))
+    if lat is None or lon is None or tst is None:
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon) and math.isfinite(tst)):
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    if baseline_tst is not None and tst <= baseline_tst:
+        return None
+    if tst > now_ts + VERIFICATION_SKEW_S:
+        return None
+    if rec.get("t") == "r" and tst >= sent_at - VERIFICATION_SKEW_S:
+        return "requested_trigger"
+    if tst >= math.floor(sent_at):
+        return "post_request_fix_observed"
+    return None
 
 
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -178,8 +268,15 @@ def format_location(
     }
     if tst is not None:
         age = now.timestamp() - tst
-        out["age"] = humanize_age(age)
+        out["age"] = (
+            f"{max(1, round(-age))} s in the future (device clock skew?)"
+            if age < 0
+            else humanize_age(age)
+        )
         out["age_seconds"] = int(age)
+        out["freshness"] = freshness(age)
+    else:
+        out["freshness"] = "unknown"
 
     address = rec.get("addr") or rec.get("display_name")
     if address:
