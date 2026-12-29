@@ -19,6 +19,16 @@ mcp_servers:
       OWNTRACKS_DEFAULT_USER: "alice"                 # who "me" is
       OWNTRACKS_DEFAULT_DEVICE: "phone"
       OWNTRACKS_HOME: "51.9607,7.6261"                # lat,lon for "how far from home"
+      # Primary device per person (person queries use it when no device is named):
+      # OWNTRACKS_PRIMARY_DEVICES_JSON: '{"alice":"phone"}'
+      # Named places (inside/outside/uncertain on every location):
+      # OWNTRACKS_PLACES_JSON: '{"home":{"lat":51.9607,"lon":7.6261,"radius_m":150}}'
+      # request_fresh_location (WRITE, off by default). Both switches required:
+      # OWNTRACKS_MQTT_ENABLED: "true"
+      # OWNTRACKS_MQTT_HOST: "mqtt.example.com"
+      # OWNTRACKS_MQTT_USERNAME: "owntracks-cmd"
+      # OWNTRACKS_MQTT_PASSWORD: "${OWNTRACKS_MQTT_PASSWORD}"
+      # OWNTRACKS_REPORT_LOCATION_ALLOW: "alice/phone"   # empty = nobody
     timeout: 60
     tools:
       resources: false

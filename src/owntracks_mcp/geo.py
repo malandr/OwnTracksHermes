@@ -9,6 +9,47 @@ from typing import Any, Iterable
 
 EARTH_RADIUS_M = 6_371_000.0
 
+# Freshness classification for a fix's age. A fix is "fresh" for five
+# minutes, "recent" for an hour, then "stale"; with no usable timestamp the
+# freshness is "unknown" -- never guessed.
+FRESH_MAX_AGE_S = 300
+RECENT_MAX_AGE_S = 3600
+
+
+def freshness(age_seconds: float | None) -> str:
+    """Classify a fix age: fresh / recent / stale / unknown.
+
+    Small negative ages (device clock slightly ahead) still count as fresh;
+    a timestamp far in the future is not trustworthy, so it is "unknown".
+    """
+    if age_seconds is None:
+        return "unknown"
+    if age_seconds < -FRESH_MAX_AGE_S:
+        return "unknown"
+    if age_seconds <= FRESH_MAX_AGE_S:
+        return "fresh"
+    if age_seconds <= RECENT_MAX_AGE_S:
+        return "recent"
+    return "stale"
+
+
+def place_status(distance_m: float, radius_m: float, accuracy_m: float | None) -> str:
+    """inside / outside / uncertain for a circular place, honouring GPS accuracy.
+
+    The true position lies somewhere in the accuracy circle around the fix:
+    only when that whole circle is inside the place is the device certainly
+    inside, and only when it is wholly outside is it certainly outside.
+    Anything straddling the boundary -- or a fix with no accuracy at all --
+    is "uncertain", not a guess.
+    """
+    if accuracy_m is None:
+        return "uncertain"
+    if distance_m + accuracy_m <= radius_m:
+        return "inside"
+    if distance_m - accuracy_m > radius_m:
+        return "outside"
+    return "uncertain"
+
 # OwnTracks "conn" field
 _CONNECTION = {"w": "wifi", "m": "mobile", "o": "offline"}
 # OwnTracks "t" (trigger) field
@@ -178,8 +219,15 @@ def format_location(
     }
     if tst is not None:
         age = now.timestamp() - tst
-        out["age"] = humanize_age(age)
+        out["age"] = (
+            f"{int(-age)} s in the future (device clock skew?)"
+            if age < -FRESH_MAX_AGE_S
+            else humanize_age(age)
+        )
         out["age_seconds"] = int(age)
+        out["freshness"] = freshness(age)
+    else:
+        out["freshness"] = "unknown"
 
     address = rec.get("addr") or rec.get("display_name")
     if address:

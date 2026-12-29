@@ -43,13 +43,25 @@ Use get_last_location for "where is X / where am I", get_location_history for
 from a place", list_devices to discover user and device names.
 create_location_reminder sets up "remind me of X when I arrive at / leave Y"
 reminders, delivered by a cron checker; list/delete manage them.
-The user "me" means the configured default user. Only the reminder tools write;
-everything else is read-only. Location data is personal: only share it with the
-person asking.
+list_places shows configured named places; locations report freshness
+(fresh <=300s, recent <=3600s, stale, unknown) and inside/outside/uncertain
+per named place -- never present a stale fix as current.
+request_fresh_location is a WRITE tool: it commands a device (MQTT
+reportLocation) and only for allowlisted devices. Only call it when a fresh
+fix is actually needed. verified=true means a qualifying new fix reached the
+Recorder; a timeout is unverified and does not prove the device is offline.
+The user "me" means the configured default user, and a person's configured
+primary device represents them when no device is named. Location data is
+personal: only share it with the person asking.
 """
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False)
 WRITES = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+# Commands a real device over MQTT: honestly not read-only, not idempotent,
+# and open-world. Gateways/clients must not auto-approve it as a read.
+COMMANDS_DEVICE = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True
+)
 DELETES = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
 
 mcp = _Server("owntracks", instructions=INSTRUCTIONS)
@@ -96,7 +108,7 @@ UserArg = Annotated[
 ]
 DeviceArg = Annotated[
     str | None,
-    Field(description="Device name of that user. Omit if the user has only one device."),
+    Field(description="Device name of that user. Omit to use the user's primary device (or their only device)."),
 ]
 
 
@@ -119,9 +131,12 @@ async def list_devices() -> dict[str, Any]:
 async def get_last_location(user: UserArg = None, device: DeviceArg = None) -> dict[str, Any]:
     """Current (most recent) position of a user/device, or of everyone if no user is given.
 
-    Returns coordinates, time and age of the fix, address (if the Recorder
-    geocodes), regions the device is in, accuracy, speed, battery and a map link.
-    Always mention how old the position is.
+    Returns coordinates, time, age and freshness (fresh/recent/stale/unknown)
+    of the fix, address (if the Recorder geocodes), regions, named-place
+    inside/outside/uncertain status, accuracy, speed, battery and a map link.
+    With no user, each person is represented by their primary device when one
+    is configured. Always mention how old the position is; a stale fix is not
+    where the person is now.
     """
     return await get_service().last_location(user, device)
 
@@ -164,9 +179,13 @@ async def get_distance(
     lon: Annotated[float | None, Field(ge=-180, le=180, description="Target longitude. Omit both to use home.")] = None,
     user: UserArg = None,
     device: DeviceArg = None,
+    place: Annotated[
+        str | None,
+        Field(description="Name of a configured place (see list_places). Instead of lat/lon."),
+    ] = None,
 ) -> dict[str, Any]:
-    """Straight-line distance from the latest position(s) to a point (or to the configured home)."""
-    return await get_service().distance(lat, lon, user, device)
+    """Straight-line distance from the latest position(s) to a point, a named place, or home."""
+    return await get_service().distance(lat, lon, user, device, place)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -179,6 +198,41 @@ async def reverse_geocode(
     return await get_service().reverse_geocode(lat, lon)
 
 
+@mcp.tool(annotations=READ_ONLY)
+@explain_errors
+async def list_places() -> dict[str, Any]:
+    """List configured named places (OWNTRACKS_PLACES_JSON) with centre and radius.
+
+    Locations report inside/outside/uncertain for each of these places,
+    honouring GPS accuracy; "uncertain" means the accuracy circle straddles
+    the boundary, not a guess either way.
+    """
+    return await get_service().list_places()
+
+
+@mcp.tool(annotations=COMMANDS_DEVICE)
+@explain_errors
+async def request_fresh_location(
+    user: UserArg = "me",
+    device: DeviceArg = None,
+    wait_seconds: Annotated[
+        float | None,
+        Field(ge=0, le=300, description="How long to wait for a verifying fix. Default: server config (30s)."),
+    ] = None,
+) -> dict[str, Any]:
+    """WRITE: ask a device for a fresh location fix (MQTT reportLocation) and verify it.
+
+    Only works for devices on the server's allowlist with MQTT enabled;
+    otherwise nothing is sent and the outcome says why. If the existing fix
+    is already fresh (<=300s) no command is sent. Requests are rate-limited
+    per device. verified=true only when a new fix with the requested trigger
+    (t="r") or timestamped after the request reaches the Recorder -- a
+    broker-acknowledged publish alone proves nothing about the phone. A
+    timeout outcome is unverified and does NOT prove the device is offline.
+    """
+    return await get_service().request_fresh_location(user, device, wait_seconds)
+
+
 @mcp.tool(annotations=WRITES)
 @explain_errors
 async def create_location_reminder(
@@ -186,8 +240,9 @@ async def create_location_reminder(
     place: Annotated[
         str,
         Field(
-            description="Where: the name of a region defined in the OwnTracks app (e.g. 'Work'), "
-            "'home' (uses OWNTRACKS_HOME), or a short label when lat/lon are given (e.g. 'Edeka Hammer Str.')."
+            description="Where: a configured named place (see list_places), the name of a region "
+            "defined in the OwnTracks app (e.g. 'Work'), 'home' (uses OWNTRACKS_HOME), or a short "
+            "label when lat/lon are given (e.g. 'Edeka Hammer Str.')."
         ),
     ],
     trigger: Annotated[str, Field(description="'arrive' or 'leave'.")] = "arrive",

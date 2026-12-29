@@ -18,8 +18,10 @@ READ_TOOLS = {
     "get_distance",
     "reverse_geocode",
     "list_location_reminders",
+    "list_places",
 }
-WRITE_TOOLS = {"create_location_reminder", "delete_location_reminder"}
+# request_fresh_location commands a device: it must never be marked read-only.
+WRITE_TOOLS = {"create_location_reminder", "delete_location_reminder", "request_fresh_location"}
 
 
 @pytest.fixture
@@ -95,6 +97,16 @@ async def test_tools_over_stdio(recorder):
             )
             assert hist["point_count"] == 49 and len(hist["points"]) == 5
             assert len(hist["stays"]) == 2
+
+            places = _payload(await session.call_tool("list_places", {}))
+            assert places["places"] == []
+
+            # No allowlist / MQTT in this config: denied, nothing sent.
+            fresh = _payload(
+                await session.call_tool("request_fresh_location", {"user": "nico"})
+            )
+            assert fresh["outcome"] == "not_allowlisted"
+            assert fresh["request_sent"] is False and fresh["verified"] is False
 
             bad = await session.call_tool("get_location_history", {"user": "anna"})
             assert _is_error(bad)

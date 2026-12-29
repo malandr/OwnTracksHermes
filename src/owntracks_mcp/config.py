@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import tzinfo
 from zoneinfo import ZoneInfo
 
@@ -15,6 +16,13 @@ class ConfigError(ValueError):
 
 
 _UNRESOLVED = re.compile(r"^\$\{[^}]*\}$")
+
+# Settings that must never be persisted to recorder.json for the reminder
+# checker. The checker only reads from the Recorder; it never publishes MQTT
+# commands, so it has no business holding the MQTT password (or any other
+# MQTT / report-location setting). Least privilege, and a leaked checker
+# config then cannot be used to command devices.
+_NEVER_PERSIST_PREFIXES = ("OWNTRACKS_MQTT_", "OWNTRACKS_REPORT_LOCATION_")
 
 
 def _clean_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -27,9 +35,18 @@ def _clean_env(env: Mapping[str, str]) -> dict[str, str]:
 
 
 def recorder_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The OWNTRACKS_* settings that are actually set."""
+    """OWNTRACKS_* settings safe to persist for the reminder checker.
+
+    MQTT and report-location settings are excluded on purpose: the checker
+    never publishes commands, so the MQTT password must not land in
+    recorder.json.
+    """
     cleaned = _clean_env(os.environ if env is None else env)
-    return {k: v for k, v in cleaned.items() if k.startswith("OWNTRACKS_")}
+    return {
+        k: v
+        for k, v in cleaned.items()
+        if k.startswith("OWNTRACKS_") and not k.startswith(_NEVER_PERSIST_PREFIXES)
+    }
 
 
 def _parse_bool_or_path(value: str | None) -> bool | str:
@@ -41,6 +58,29 @@ def _parse_bool_or_path(value: str | None) -> bool | str:
     if v.lower() in ("0", "false", "no", "off"):
         return False
     return v  # path to a CA bundle
+
+
+def _parse_bool(name: str, value: str | None, default: bool = False) -> bool:
+    if value is None or value.strip() == "":
+        return default
+    v = value.strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"{name} must be true or false, got {value!r}")
+
+
+def _parse_number(name: str, value: str | None, default: float, *, lo: float, hi: float) -> float:
+    if value is None or value.strip() == "":
+        return default
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be a number, got {value!r}") from exc
+    if not lo <= number <= hi:
+        raise ConfigError(f"{name} must be between {lo:g} and {hi:g}, got {value!r}")
+    return number
 
 
 def _parse_point(value: str | None) -> tuple[float, float] | None:
@@ -56,6 +96,138 @@ def _parse_point(value: str | None) -> tuple[float, float] | None:
     return lat, lon
 
 
+def _parse_json(name: str, value: str | None) -> object:
+    if value is None or not value.strip():
+        return None
+    try:
+        return json.loads(value)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be valid JSON: {exc}") from exc
+
+
+def _parse_primary_devices(value: str | None) -> dict[str, str]:
+    """OWNTRACKS_PRIMARY_DEVICES_JSON: ``{"anna": "iphone", "nico": "pixel"}``.
+
+    Keys are stored lower-cased; values keep their configured spelling and are
+    matched against the Recorder's device list case-insensitively.
+    """
+    raw = _parse_json("OWNTRACKS_PRIMARY_DEVICES_JSON", value)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(
+            'OWNTRACKS_PRIMARY_DEVICES_JSON must be a JSON object like {"anna": "iphone"}'
+        )
+    out: dict[str, str] = {}
+    for user, device in raw.items():
+        if not isinstance(user, str) or not user.strip():
+            raise ConfigError("OWNTRACKS_PRIMARY_DEVICES_JSON keys must be non-empty user names")
+        if not isinstance(device, str) or not device.strip():
+            raise ConfigError(
+                f"OWNTRACKS_PRIMARY_DEVICES_JSON[{user!r}] must be a non-empty device name"
+            )
+        out[user.strip().lower()] = device.strip()
+    return out
+
+
+@dataclass(frozen=True)
+class Place:
+    name: str
+    lat: float
+    lon: float
+    radius_m: float = 150.0
+
+
+def _parse_places(value: str | None) -> dict[str, Place]:
+    """OWNTRACKS_PLACES_JSON: named circular places.
+
+    Object form (preferred)::
+
+        {"home": {"lat": 51.96, "lon": 7.62, "radius_m": 150},
+         "school": {"lat": 51.95, "lon": 7.60}}
+
+    A list of ``{"name": ..., "lat": ..., "lon": ..., "radius_m": ...}``
+    objects is also accepted. ``radius_m`` defaults to 150.
+    Keys are stored lower-cased; ``Place.name`` keeps the configured spelling.
+    """
+    raw = _parse_json("OWNTRACKS_PLACES_JSON", value)
+    if raw is None:
+        return {}
+    entries: list[tuple[object, object]] = []
+    if isinstance(raw, dict):
+        entries = list(raw.items())
+    elif isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict) or "name" not in item:
+                raise ConfigError(
+                    "OWNTRACKS_PLACES_JSON list entries must be objects with a 'name'"
+                )
+            entries.append((item["name"], item))
+    else:
+        raise ConfigError(
+            'OWNTRACKS_PLACES_JSON must be a JSON object like '
+            '{"home": {"lat": 51.96, "lon": 7.62, "radius_m": 150}}'
+        )
+    out: dict[str, Place] = {}
+    for name, spec in entries:
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError("OWNTRACKS_PLACES_JSON place names must be non-empty strings")
+        if not isinstance(spec, dict):
+            raise ConfigError(f"OWNTRACKS_PLACES_JSON[{name!r}] must be an object with lat/lon")
+        try:
+            lat, lon = float(spec["lat"]), float(spec["lon"])
+            radius = float(spec.get("radius_m", 150))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"OWNTRACKS_PLACES_JSON[{name!r}] needs numeric lat, lon and optional radius_m"
+            ) from exc
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise ConfigError(f"OWNTRACKS_PLACES_JSON[{name!r}] coordinates are out of range")
+        if not 25 <= radius <= 50_000:
+            raise ConfigError(
+                f"OWNTRACKS_PLACES_JSON[{name!r}] radius_m must be between 25 and 50000"
+            )
+        out[name.strip().lower()] = Place(name.strip(), lat, lon, radius)
+    return out
+
+
+def _valid_topic_segment(segment: str) -> bool:
+    """A user/device name usable as one MQTT topic level (no wildcards)."""
+    return bool(segment) and not any(c in segment for c in "/+#") and segment == segment.strip() \
+        and all(ord(c) >= 0x20 for c in segment)
+
+
+def _parse_allowlist(value: str | None) -> frozenset[tuple[str, str]]:
+    """OWNTRACKS_REPORT_LOCATION_ALLOW: who may be sent reportLocation.
+
+    Comma-separated ``user/device`` entries; ``user/*`` allows any device of
+    that user. Empty/unset means **nobody** -- the write tool is off until a
+    device is explicitly listed. There is deliberately no ``*`` (everyone)
+    form. Matching is case-insensitive.
+    """
+    if value is None or not value.strip():
+        return frozenset()
+    out: set[tuple[str, str]] = set()
+    for entry in value.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        user, sep, device = entry.partition("/")
+        user, device = user.strip(), device.strip()
+        if not sep or not _valid_topic_segment(user) or user == "*":
+            raise ConfigError(
+                "OWNTRACKS_REPORT_LOCATION_ALLOW entries must look like 'user/device' "
+                f"or 'user/*', got {entry!r}"
+            )
+        if device != "*" and not _valid_topic_segment(device):
+            raise ConfigError(
+                "OWNTRACKS_REPORT_LOCATION_ALLOW entries must look like 'user/device' "
+                f"or 'user/*', got {entry!r}"
+            )
+        out.add((user.lower(), device.lower()))
+    return frozenset(out)
+
+
 @dataclass(frozen=True)
 class Settings:
     url: str
@@ -67,10 +239,41 @@ class Settings:
     default_user: str | None = None
     default_device: str | None = None
     home: tuple[float, float] | None = None
+    # Primary device per person: lower-cased user -> device name as configured.
+    primary_devices: dict[str, str] = field(default_factory=dict)
+    # Named places: lower-cased name -> Place.
+    places: dict[str, Place] = field(default_factory=dict)
+    # reportLocation (request_fresh_location). All off/empty by default.
+    report_location_allow: frozenset[tuple[str, str]] = frozenset()
+    report_location_timeout_s: float = 30.0
+    report_location_poll_interval_s: float = 2.0
+    report_location_min_interval_s: float = 60.0
+    mqtt_enabled: bool = False
+    mqtt_host: str | None = None
+    mqtt_port: int = 1883
+    mqtt_username: str | None = None
+    mqtt_password: str | None = None
+    mqtt_tls: bool = False
+    mqtt_topic_prefix: str = "owntracks"
+    mqtt_client_id: str = "owntracks-mcp"
 
     @property
     def api_base(self) -> str:
         return f"{self.url}/api/0"
+
+    def primary_device_for(self, user: str | None) -> str | None:
+        if not user:
+            return None
+        return self.primary_devices.get(user.strip().lower())
+
+    def place_named(self, name: str | None) -> Place | None:
+        if not name:
+            return None
+        return self.places.get(name.strip().lower())
+
+    def report_location_allowed(self, user: str, device: str) -> bool:
+        allow = self.report_location_allow
+        return (user.lower(), device.lower()) in allow or (user.lower(), "*") in allow
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -91,19 +294,59 @@ class Settings:
         except Exception as exc:  # ZoneInfoNotFoundError, ValueError
             raise ConfigError(f"Unknown OWNTRACKS_TIMEZONE {tz_name!r}") from exc
 
-        try:
-            timeout = float(env.get("OWNTRACKS_TIMEOUT") or 15)
-        except ValueError as exc:
-            raise ConfigError("OWNTRACKS_TIMEOUT must be a number of seconds") from exc
+        mqtt_enabled = _parse_bool("OWNTRACKS_MQTT_ENABLED", env.get("OWNTRACKS_MQTT_ENABLED"))
+        mqtt_host = (env.get("OWNTRACKS_MQTT_HOST") or "").strip() or None
+        if mqtt_enabled and not mqtt_host:
+            raise ConfigError(
+                "OWNTRACKS_MQTT_ENABLED is true but OWNTRACKS_MQTT_HOST is not set"
+            )
+        mqtt_port = int(
+            _parse_number("OWNTRACKS_MQTT_PORT", env.get("OWNTRACKS_MQTT_PORT"), 1883, lo=1, hi=65535)
+        )
+        if env.get("OWNTRACKS_MQTT_PASSWORD") and not env.get("OWNTRACKS_MQTT_USERNAME"):
+            raise ConfigError(
+                "OWNTRACKS_MQTT_PASSWORD is set but OWNTRACKS_MQTT_USERNAME is not"
+            )
+        topic_prefix = (env.get("OWNTRACKS_MQTT_TOPIC_PREFIX") or "owntracks").strip().strip("/")
+        if not topic_prefix or not all(
+            _valid_topic_segment(seg) for seg in topic_prefix.split("/")
+        ):
+            raise ConfigError(
+                "OWNTRACKS_MQTT_TOPIC_PREFIX must be a plain topic prefix like 'owntracks'"
+            )
 
         return cls(
             url=url,
             username=env.get("OWNTRACKS_USERNAME") or None,
             password=env.get("OWNTRACKS_PASSWORD") or None,
             verify=_parse_bool_or_path(env.get("OWNTRACKS_VERIFY_SSL")),
-            timeout=timeout,
+            timeout=_parse_number("OWNTRACKS_TIMEOUT", env.get("OWNTRACKS_TIMEOUT"), 15, lo=0.1, hi=600),
             timezone=tz,
             default_user=env.get("OWNTRACKS_DEFAULT_USER") or None,
             default_device=env.get("OWNTRACKS_DEFAULT_DEVICE") or None,
             home=_parse_point(env.get("OWNTRACKS_HOME")),
+            primary_devices=_parse_primary_devices(env.get("OWNTRACKS_PRIMARY_DEVICES_JSON")),
+            places=_parse_places(env.get("OWNTRACKS_PLACES_JSON")),
+            report_location_allow=_parse_allowlist(env.get("OWNTRACKS_REPORT_LOCATION_ALLOW")),
+            report_location_timeout_s=_parse_number(
+                "OWNTRACKS_REPORT_LOCATION_TIMEOUT_S",
+                env.get("OWNTRACKS_REPORT_LOCATION_TIMEOUT_S"), 30, lo=0, hi=300,
+            ),
+            report_location_poll_interval_s=_parse_number(
+                "OWNTRACKS_REPORT_LOCATION_POLL_INTERVAL_S",
+                env.get("OWNTRACKS_REPORT_LOCATION_POLL_INTERVAL_S"), 2, lo=0.1, hi=60,
+            ),
+            report_location_min_interval_s=_parse_number(
+                "OWNTRACKS_REPORT_LOCATION_MIN_INTERVAL_S",
+                env.get("OWNTRACKS_REPORT_LOCATION_MIN_INTERVAL_S"), 60, lo=0, hi=86400,
+            ),
+            mqtt_enabled=mqtt_enabled,
+            mqtt_host=mqtt_host,
+            mqtt_port=mqtt_port,
+            mqtt_username=env.get("OWNTRACKS_MQTT_USERNAME") or None,
+            mqtt_password=env.get("OWNTRACKS_MQTT_PASSWORD") or None,
+            mqtt_tls=_parse_bool("OWNTRACKS_MQTT_TLS", env.get("OWNTRACKS_MQTT_TLS")),
+            mqtt_topic_prefix=topic_prefix,
+            mqtt_client_id=(env.get("OWNTRACKS_MQTT_CLIENT_ID") or "owntracks-mcp").strip()
+            or "owntracks-mcp",
         )
